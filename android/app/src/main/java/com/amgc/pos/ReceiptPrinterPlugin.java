@@ -134,25 +134,78 @@ public class ReceiptPrinterPlugin extends Plugin {
                 write(adapter, address, bytes);
                 call.resolve();
             } catch (Exception e) {
-                call.reject("The printer didn't answer. Check that it's on, charged and near this tablet.", "PRINT_FAILED", e);
+                // Android's own reason goes in the message, so the toast tells us why.
+                String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                call.reject("The printer didn't answer. Check that it's on, charged, near this tablet and not connected to another device. (" + reason + ")", "PRINT_FAILED", e);
             }
         }).start();
+    }
+
+    // A running scan slows connecting down, so stop one if it's running. On Android 12+ that needs
+    // BLUETOOTH_SCAN, which this app doesn't ask for (printers are paired in Android's settings):
+    // calling it without the permission throws a SecurityException, which used to fail EVERY print
+    // before the printer was even contacted. Skipping it is harmless.
+    @SuppressLint("MissingPermission")
+    private void stopDiscovery(BluetoothAdapter adapter) {
+        try {
+            if (adapter.isDiscovering()) adapter.cancelDiscovery();
+        } catch (SecurityException noScanPermission) {
+            // Not allowed to scan, so this app can't have started one either.
+        }
+    }
+
+    // Cheap printers differ in which connection they accept, so try the standard one, then an
+    // insecure one, then RFCOMM channel 1 directly (what many PT-210 / GOOJPRT-type printers need).
+    // A failed socket is closed before the next try; a socket left open blocks the next connect.
+    @SuppressLint({ "MissingPermission", "DiscouragedPrivateApi" })
+    private BluetoothSocket connect(BluetoothDevice device) throws IOException {
+        IOException last;
+        BluetoothSocket socket = device.createRfcommSocketToServiceRecord(SPP_UUID);
+        try {
+            socket.connect();
+            return socket;
+        } catch (IOException e) {
+            last = e;
+            closeQuietly(socket);
+        }
+
+        socket = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+        try {
+            socket.connect();
+            return socket;
+        } catch (IOException e) {
+            last = e;
+            closeQuietly(socket);
+        }
+
+        try {
+            socket = (BluetoothSocket) device.getClass().getMethod("createRfcommSocket", int.class).invoke(device, 1);
+            if (socket != null) {
+                socket.connect();
+                return socket;
+            }
+        } catch (IOException e) {
+            last = e;
+            closeQuietly(socket);
+        } catch (ReflectiveOperationException ignored) {
+            // Not on this Android version: report the earlier failure.
+        }
+        throw last;
+    }
+
+    private void closeQuietly(BluetoothSocket socket) {
+        try {
+            if (socket != null) socket.close();
+        } catch (IOException ignored) {
+            // Already closed.
+        }
     }
 
     @SuppressLint("MissingPermission")
     private void write(BluetoothAdapter adapter, String address, byte[] bytes) throws IOException, InterruptedException {
         BluetoothDevice device = adapter.getRemoteDevice(address);
-        adapter.cancelDiscovery();
-
-        BluetoothSocket socket;
-        try {
-            socket = device.createRfcommSocketToServiceRecord(SPP_UUID);
-            socket.connect();
-        } catch (IOException secureFailed) {
-            // Some printers only accept an insecure (unauthenticated) connection.
-            socket = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
-            socket.connect();
-        }
+        stopDiscovery(adapter);
+        BluetoothSocket socket = connect(device);
 
         try {
             OutputStream out = socket.getOutputStream();
